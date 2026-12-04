@@ -1,0 +1,20 @@
+# Security Summary
+
+SheetCraft Studio maintains a multi-layered reliability and security architecture across its React/TypeScript frontend, HyperFormula evaluation engine, Express AI proxy server, and Cloud Firestore database rules:
+
+- **API Key & Outbound Request Protection**: Gemini and OpenAI-compatible credentials remain exclusively in server-side environment variables (`server/aiProviders.ts`, `server/config.ts`) and are never exposed to browser bundles. Custom `OPENAI_COMPATIBLE_BASE_URL` targets are validated for HTTP/HTTPS protocols and restricted against cloud metadata endpoints before dispatching requests.
+- **Authentication, Authorization & Rate Limiting**: Administrative routes under `/api/admin/*` verify Firebase ID tokens against Google JWKS keys via `requireAdminUser` (`server/security.ts`) and enforce bootstrap admin identity checks (`mbogokiiru@gmail.com`). AI endpoints under `/api/ai/*` enforce sliding-window rate limits with bounded memory eviction (`pruneExpiredRateBuckets`), null-byte removal, and prompt length bounds (`sanitizeUserPrompt`).
+- **Firestore Schema & Access Control Parity**: Firestore security rules (`firestore.rules`) enforce email-verified writes, `request.time` timestamp integrity, role escalation prevention, immutable version snapshots/audit logs, and parent-document existence gates. Client storage operations (`src/services/cloudStorage.ts`) align with these field-level rules across owner saves, shared collaborator editor saves, and automation script updates.
+- **Spreadsheet Import/Export Hardening**: CSV exports neutralize formula-triggering prefixes (`sanitizeCsvCell` in `src/utils/workbook.ts`). Spreadsheet `.xlsx`/`.csv` imports enforce explicit sheet (25), row (5,000), and column (100) caps alongside prototype key filtering (`__proto__`, `constructor`, `prototype`) in `parseWorkbookFile` to prevent sparse-range memory exhaustion and object pollution when handling untrusted files on `xlsx@0.18.5` (latest available version on public npm).
+- **Resilient State & Error Boundaries**: Local persistence (`loadLocalWorkbooks`) validates cached models through `sanitizeWorkbookModel`, preventing empty-sheet render crashes and providing cache-reset recovery in `ErrorBoundary.tsx`.
+
+## PoC Verification
+
+All security and reliability safeguards were verified through automated unit tests (`npx tsx --test tests/*.test.ts`), Firestore rules linting (`npx eslint firestore.rules`), TypeScript type-checking (`npm run lint`), and production bundling (`npm run build`):
+
+1. **Oversized Spreadsheet Dimension Clamping Check**: Serialized a 5,050-row x 105-column spreadsheet payload and passed it into `parseWorkbookFile`. Verified the parser safely capped dimensions to `5000 x 100` without crashing and preserved header cell `A1`.
+2. **Corrupted Cache & Empty Sheet Recovery**: Passed `{ id: 'wb_bad', name: 'Broken Cache', activeSheet: 'NonExistent', sheets: [] }` and malformed objects to `sanitizeWorkbookModel`. Verified automatic sheet repair (`sheets.length === 1`) and safe `null` rejection for invalid payloads.
+3. **CSV Formula Neutralization**: Verified `sanitizeCsvCell` escapes leading `=`, `+`, `-`, `@`, tab, and carriage return characters before file download.
+4. **Numeric Overflow & Comma Parsing**: Passed `"$1,234.56"`, `"$2,500"`, `"$1,000"`, and `"1e999"` through `analyzeSheet` and `buildChartSeries`. Verified comma currency sums accurately (`4734.56`) while `Infinity` values are excluded from statistical aggregates.
+5. **Rate Limiter Memory Eviction & Admin Guard**: Verified `createRateLimiter` returns HTTP `429` after exceeding quota, `pruneExpiredRateBuckets` reclaims expired client entries (`0` remaining after window expiry), and `requireAuthenticatedUser`/`requireAdminUser` reject unauthenticated requests with HTTP `401`.
+6. **Firestore Rules Integrity**: Verified all 12 security invariants pass static assertions (`tests/securityAndRules.test.ts`) and `npx eslint firestore.rules` exits cleanly with zero errors.

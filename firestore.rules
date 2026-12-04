@@ -1,0 +1,530 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'mbogokiiru@gmail.com'
+      );
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Connection test document (read-only)
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    // Admins collection
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Validation Blueprint: UserProfile
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'plan', 'theme', 'aiRequestsUsed', 'storageBytesUsed', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'plan', 'activeWorkspaceId', 'theme', 'aiRequestsUsed', 'storageBytesUsed', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isBoundedString(data.displayName, 1, 120)
+        && data.role in ['user', 'admin']
+        && data.plan in ['free', 'professional', 'business', 'enterprise']
+        && (!('activeWorkspaceId' in data) || isValidId(data.activeWorkspaceId))
+        && data.theme in ['light', 'dark']
+        && data.aiRequestsUsed is int && data.aiRequestsUsed >= 0 && data.aiRequestsUsed <= 10000000
+        && data.storageBytesUsed is int && data.storageBytesUsed >= 0 && data.storageBytesUsed <= 107374182400
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: UserPrivateInfo (PII Isolation)
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isBoundedString(data.email, 3, 320)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isVerified() && (isOwner(userId) || isAdmin())
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && (incoming().role == 'user' || isAdmin())
+        && (incoming().plan == 'free' || isAdmin())
+        && incoming().aiRequestsUsed == 0
+        && incoming().storageBytesUsed == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isVerified() && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().plan == existing().plan
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeWorkspaceId', 'theme', 'aiRequestsUsed', 'storageBytesUsed', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if false;
+        allow create: if isValidId(userId) && isValidId(docId) && docId == 'info'
+          && isVerified() && (isOwner(userId) || isAdmin())
+          && isValidUserPrivateInfo(incoming())
+          && incoming().uid == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(docId) && docId == 'info'
+          && isVerified() && isValidUserPrivateInfo(incoming())
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isOwner(userId) || isAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+    }
+
+    // Validation Blueprint: Workspace
+    function isValidWorkspace(data) {
+      return data.keys().hasAll(['id', 'name', 'type', 'ownerId', 'plan', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'type', 'ownerId', 'plan', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isBoundedString(data.name, 1, 120)
+        && data.type in ['personal', 'organization']
+        && isValidId(data.ownerId)
+        && data.plan in ['free', 'professional', 'business', 'enterprise']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'addedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'addedBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isBoundedString(data.displayName, 1, 120)
+        && data.role in ['owner', 'editor', 'viewer']
+        && isValidId(data.addedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceInvitation(data) {
+      return data.keys().hasAll(['id', 'workspaceId', 'inviteeEmail', 'role', 'status', 'invitedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'workspaceId', 'inviteeEmail', 'role', 'status', 'invitedBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.workspaceId)
+        && isBoundedString(data.inviteeEmail, 3, 320)
+        && data.role in ['editor', 'viewer']
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.invitedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isWorkspaceOwner(workspaceId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+        && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid;
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid));
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && (isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid) || isWorkspaceMember(workspaceId));
+      allow list: if isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid);
+      allow create: if isValidId(workspaceId) && isVerified()
+        && isValidWorkspace(incoming())
+        && incoming().id == workspaceId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(workspaceId) && isVerified()
+        && isValidWorkspace(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'plan', 'updatedAt']))
+        );
+      allow delete: if isValidId(workspaceId) && isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+
+      match /members/{memberId} {
+        allow get: if isValidId(workspaceId) && isValidId(memberId) && (isAdmin() || isWorkspaceOwner(workspaceId) || isWorkspaceMember(workspaceId));
+        allow list: if isAdmin() || isWorkspaceOwner(workspaceId) || isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(memberId) && isVerified()
+          && isValidWorkspaceMember(incoming())
+          && incoming().uid == memberId
+          && incoming().addedBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isAdmin() || isWorkspaceOwner(workspaceId));
+        allow update: if isValidId(workspaceId) && isValidId(memberId) && isVerified()
+          && isValidWorkspaceMember(incoming())
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isAdmin() || isWorkspaceOwner(workspaceId))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'updatedAt']);
+        allow delete: if isValidId(workspaceId) && isValidId(memberId) && isVerified() && (isAdmin() || isWorkspaceOwner(workspaceId) || isOwner(memberId));
+      }
+
+      match /invitations/{inviteId} {
+        allow get: if isValidId(workspaceId) && isValidId(inviteId) && (isAdmin() || isWorkspaceOwner(workspaceId) || (isVerified() && existing().inviteeEmail == request.auth.token.email));
+        allow list: if isAdmin() || isWorkspaceOwner(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(inviteId) && isVerified()
+          && isValidWorkspaceInvitation(incoming())
+          && incoming().id == inviteId
+          && incoming().workspaceId == workspaceId
+          && incoming().invitedBy == request.auth.uid
+          && incoming().status == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isAdmin() || isWorkspaceOwner(workspaceId));
+        allow update: if isValidId(workspaceId) && isValidId(inviteId) && isVerified()
+          && isValidWorkspaceInvitation(incoming())
+          && incoming().id == existing().id
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().invitedBy == existing().invitedBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existing().status == 'pending'
+          && (
+            isAdmin() ||
+            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'updatedAt'])) ||
+            (existing().inviteeEmail == request.auth.token.email && incoming().status == 'accepted' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+        allow delete: if isValidId(workspaceId) && isValidId(inviteId) && isVerified() && (isAdmin() || isWorkspaceOwner(workspaceId));
+      }
+    }
+
+    // Validation Blueprint: Workbook
+    function isValidWorkbook(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'workspaceId', 'name', 'folder', 'activeSheet', 'sheetOrder', 'editorIds', 'viewerIds', 'versionCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'workspaceId', 'name', 'folder', 'description', 'activeSheet', 'sheetOrder', 'editorIds', 'viewerIds', 'versionCount', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && isValidId(data.workspaceId)
+        && isBoundedString(data.name, 1, 160)
+        && isBoundedString(data.folder, 1, 100)
+        && (!('description' in data) || isBoundedString(data.description, 0, 1000))
+        && isBoundedString(data.activeSheet, 1, 100)
+        && data.sheetOrder is list && data.sheetOrder.size() >= 1 && data.sheetOrder.size() <= 50 && data.sheetOrder[0] is string
+        && data.editorIds is list && data.editorIds.size() <= 25 && (data.editorIds.size() == 0 || data.editorIds[0] is string)
+        && data.viewerIds is list && data.viewerIds.size() <= 25 && (data.viewerIds.size() == 0 || data.viewerIds[0] is string)
+        && data.versionCount is int && data.versionCount >= 1 && data.versionCount <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkbookSheet(data) {
+      return data.keys().hasAll(['id', 'workbookId', 'name', 'rowCount', 'colCount', 'rows', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'workbookId', 'name', 'rowCount', 'colCount', 'rows', 'colWidths', 'cellStyles', 'frozenRows', 'frozenCols', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.workbookId)
+        && isBoundedString(data.name, 1, 100)
+        && data.rowCount is int && data.rowCount >= 0 && data.rowCount <= 5000
+        && data.colCount is int && data.colCount >= 0 && data.colCount <= 100
+        && data.rows is list && data.rows.size() <= 2000
+        && (!('colWidths' in data) || data.colWidths is map)
+        && (!('cellStyles' in data) || data.cellStyles is map)
+        && (!('frozenRows' in data) || (data.frozenRows is int && data.frozenRows >= 0 && data.frozenRows <= 20))
+        && (!('frozenCols' in data) || (data.frozenCols is int && data.frozenCols >= 0 && data.frozenCols <= 20))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkbookVersion(data) {
+      return data.keys().hasAll(['id', 'workbookId', 'versionNumber', 'summary', 'createdBy', 'sheets', 'createdAt'])
+        && data.keys().hasOnly(['id', 'workbookId', 'versionNumber', 'summary', 'createdBy', 'sheets', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.workbookId)
+        && data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 10000
+        && isBoundedString(data.summary, 1, 300)
+        && isValidId(data.createdBy)
+        && data.sheets is list && data.sheets.size() >= 1 && data.sheets.size() <= 50
+        && data.createdAt is timestamp;
+    }
+
+    function canReadWorkbook(wb) {
+      return isSignedIn() && (
+        wb.ownerId == request.auth.uid ||
+        request.auth.uid in wb.editorIds ||
+        request.auth.uid in wb.viewerIds
+      );
+    }
+
+    function canEditWorkbook(wb) {
+      return isSignedIn() && (
+        wb.ownerId == request.auth.uid ||
+        request.auth.uid in wb.editorIds
+      );
+    }
+
+    function getParentWorkbook(workbookId) {
+      return get(/databases/$(database)/documents/workbooks/$(workbookId)).data;
+    }
+
+    match /workbooks/{workbookId} {
+      allow get: if isValidId(workbookId) && (isAdmin() || canReadWorkbook(existing()));
+      allow list: if isAdmin() || (isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        request.auth.uid in existing().editorIds ||
+        request.auth.uid in existing().viewerIds
+      ));
+      allow create: if isValidId(workbookId) && isVerified()
+        && isValidWorkbook(incoming())
+        && incoming().id == workbookId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/workspaces/$(incoming().workspaceId));
+      allow update: if isValidId(workbookId) && isVerified()
+        && isValidWorkbook(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'folder', 'description', 'activeSheet', 'sheetOrder', 'editorIds', 'viewerIds', 'versionCount', 'updatedAt'])) ||
+          (request.auth.uid in existing().editorIds
+            && incoming().diff(existing()).affectedKeys().hasOnly(['activeSheet', 'sheetOrder', 'versionCount', 'updatedAt']))
+        );
+      allow delete: if isValidId(workbookId) && isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+
+      match /sheets/{sheetId} {
+        allow get: if isValidId(workbookId) && isValidId(sheetId) && exists(/databases/$(database)/documents/workbooks/$(workbookId)) && (isAdmin() || canReadWorkbook(getParentWorkbook(workbookId)));
+        allow list: if exists(/databases/$(database)/documents/workbooks/$(workbookId)) && (isAdmin() || canReadWorkbook(getParentWorkbook(workbookId)));
+        allow create: if isValidId(workbookId) && isValidId(sheetId) && isVerified()
+          && exists(/databases/$(database)/documents/workbooks/$(workbookId))
+          && isValidWorkbookSheet(incoming())
+          && incoming().id == sheetId
+          && incoming().workbookId == workbookId
+          && incoming().updatedAt == request.time
+          && (isAdmin() || canEditWorkbook(getParentWorkbook(workbookId)));
+        allow update: if isValidId(workbookId) && isValidId(sheetId) && isVerified()
+          && exists(/databases/$(database)/documents/workbooks/$(workbookId))
+          && isValidWorkbookSheet(incoming())
+          && incoming().id == existing().id
+          && incoming().workbookId == existing().workbookId
+          && incoming().updatedAt == request.time
+          && (isAdmin() || canEditWorkbook(getParentWorkbook(workbookId)))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'rowCount', 'colCount', 'rows', 'colWidths', 'cellStyles', 'frozenRows', 'frozenCols', 'updatedAt']);
+        allow delete: if isValidId(workbookId) && isValidId(sheetId) && isVerified()
+          && exists(/databases/$(database)/documents/workbooks/$(workbookId))
+          && (isAdmin() || canEditWorkbook(getParentWorkbook(workbookId)));
+      }
+
+      match /versions/{versionId} {
+        allow get: if isValidId(workbookId) && isValidId(versionId) && exists(/databases/$(database)/documents/workbooks/$(workbookId)) && (isAdmin() || canReadWorkbook(getParentWorkbook(workbookId)));
+        allow list: if exists(/databases/$(database)/documents/workbooks/$(workbookId)) && (isAdmin() || canReadWorkbook(getParentWorkbook(workbookId)));
+        allow create: if isValidId(workbookId) && isValidId(versionId) && isVerified()
+          && exists(/databases/$(database)/documents/workbooks/$(workbookId))
+          && isValidWorkbookVersion(incoming())
+          && incoming().id == versionId
+          && incoming().workbookId == workbookId
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && (isAdmin() || canEditWorkbook(getParentWorkbook(workbookId)));
+        allow update: if false;
+        allow delete: if isValidId(workbookId) && isValidId(versionId) && isAdmin();
+      }
+    }
+
+    // Validation Blueprint: SpreadsheetTemplate
+    function isValidTemplate(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'workspaceId', 'name', 'category', 'isPublic', 'sheets', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'workspaceId', 'name', 'category', 'description', 'isPublic', 'sheets', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && isValidId(data.workspaceId)
+        && isBoundedString(data.name, 1, 140)
+        && isBoundedString(data.category, 1, 80)
+        && (!('description' in data) || isBoundedString(data.description, 0, 600))
+        && data.isPublic is bool
+        && data.sheets is list && data.sheets.size() >= 1 && data.sheets.size() <= 50
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /templates/{templateId} {
+      allow get: if isValidId(templateId) && (isAdmin() || existing().isPublic == true || (isSignedIn() && existing().ownerId == request.auth.uid));
+      allow list: if isAdmin() || existing().isPublic == true || (isSignedIn() && existing().ownerId == request.auth.uid);
+      allow create: if isValidId(templateId) && isVerified()
+        && isValidTemplate(incoming())
+        && incoming().id == templateId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/workspaces/$(incoming().workspaceId));
+      allow update: if isValidId(templateId) && isVerified()
+        && isValidTemplate(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isAdmin() || (existing().ownerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'description', 'isPublic', 'sheets', 'updatedAt'])));
+      allow delete: if isValidId(templateId) && isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+    }
+
+    // Validation Blueprint: ExecutionRun
+    function isValidExecutionRun(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'workspaceId', 'mode', 'status', 'totalQuestions', 'completedQuestions', 'failedQuestions', 'currentIndex', 'batchSize', 'durationMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'workspaceId', 'mode', 'status', 'totalQuestions', 'completedQuestions', 'failedQuestions', 'currentIndex', 'batchSize', 'durationMs', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && isValidId(data.workspaceId)
+        && data.mode in ['sequential-10k', 'batch-solve', 'qa-audit']
+        && data.status in ['running', 'paused', 'completed', 'stopped']
+        && data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 100000
+        && data.completedQuestions is int && data.completedQuestions >= 0 && data.completedQuestions <= 100000
+        && data.failedQuestions is int && data.failedQuestions >= 0 && data.failedQuestions <= 100000
+        && data.currentIndex is int && data.currentIndex >= 0 && data.currentIndex <= 100000
+        && data.batchSize is int && data.batchSize >= 1 && data.batchSize <= 1000
+        && data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 864000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /executionRuns/{runId} {
+      allow get: if isValidId(runId) && (isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid);
+      allow create: if isValidId(runId) && isVerified()
+        && isValidExecutionRun(incoming())
+        && incoming().id == runId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/workspaces/$(incoming().workspaceId));
+      allow update: if isValidId(runId) && isVerified()
+        && isValidExecutionRun(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().ownerId == request.auth.uid
+            && existing().status in ['running', 'paused']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedQuestions', 'failedQuestions', 'currentIndex', 'batchSize', 'durationMs', 'updatedAt']))
+        );
+      allow delete: if isValidId(runId) && isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+    }
+
+    // Validation Blueprint: AutomationScript
+    function isValidAutomationScript(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'workspaceId', 'name', 'targetPlatform', 'scriptCode', 'isReviewed', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'workspaceId', 'name', 'targetPlatform', 'description', 'scriptCode', 'isReviewed', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && isValidId(data.workspaceId)
+        && isBoundedString(data.name, 1, 160)
+        && data.targetPlatform in ['vba', 'office-scripts', 'power-query', 'formula-pipeline']
+        && (!('description' in data) || isBoundedString(data.description, 0, 1000))
+        && isBoundedString(data.scriptCode, 1, 50000)
+        && data.isReviewed is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /automations/{automationId} {
+      allow get: if isValidId(automationId) && (isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid);
+      allow create: if isValidId(automationId) && isVerified()
+        && isValidAutomationScript(incoming())
+        && incoming().id == automationId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/workspaces/$(incoming().workspaceId));
+      allow update: if isValidId(automationId) && isVerified()
+        && isValidAutomationScript(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'targetPlatform', 'description', 'scriptCode', 'isReviewed', 'updatedAt']))
+        );
+      allow delete: if isValidId(automationId) && isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+    }
+
+    // Validation Blueprint: AuditLog (append-only)
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'actorId', 'workspaceId', 'action', 'resourceType', 'resourceId', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorId', 'workspaceId', 'action', 'resourceType', 'resourceId', 'summary', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.actorId)
+        && isValidId(data.workspaceId)
+        && isBoundedString(data.action, 1, 100)
+        && isBoundedString(data.resourceType, 1, 64)
+        && isValidId(data.resourceId)
+        && isBoundedString(data.summary, 1, 400)
+        && data.createdAt is timestamp;
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && (isAdmin() || (isSignedIn() && existing().actorId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().actorId == request.auth.uid);
+      allow create: if isValidId(logId) && isVerified()
+        && isValidAuditLog(incoming())
+        && incoming().id == logId
+        && incoming().actorId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+  }
+}
